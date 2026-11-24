@@ -34,6 +34,7 @@ static int	merge_closing(int c, int c_local, List **exceptions, List *exceptions
 static bool exception_matches_conditions(int sqlerrstate, PLpgSQL_condition *cond);
 static bool found_shadowed_variable(char *varname, PLpgSQL_stmt_stack_item *current, PLpgSQL_checkstate *cstate);
 static void check_dynamic_sql(PLpgSQL_checkstate *cstate, PLpgSQL_stmt *stmt, PLpgSQL_expr *query, plch_cursorvar *cvar, bool into, PLpgSQL_variable *target, List *params);
+static void check_dynamic_cursor_fetch(PLpgSQL_checkstate *cstate, PLpgSQL_expr *dynexpr, PLpgSQL_variable *target, List *params);
 static bool is_inside_protected_block(PLpgSQL_stmt_stack_item *current);
 
 typedef struct DynSQLParams
@@ -1333,8 +1334,19 @@ plpgsql_check_stmt(PLpgSQL_checkstate *cstate, PLpgSQL_stmt *stmt, int *closing,
 						{
 							if (cvar->query)
 							{
-								plpgsql_check_assignment_to_variable(cstate, cvar->query,
-																	 stmt_fetch->target, -1);
+								/*
+								 * The query of a cursor opened by OPEN ...
+								 * FOR EXECUTE is the dynamic query prepared
+								 * by check_dynamic_sql(), and it has to be
+								 * checked the same way.
+								 */
+								if (stmt_open && stmt_open->dynquery)
+									check_dynamic_cursor_fetch(cstate, cvar->query,
+															   stmt_fetch->target,
+															   stmt_open->params);
+								else
+									plpgsql_check_assignment_to_variable(cstate, cvar->query,
+																		 stmt_fetch->target, -1);
 							}
 							else if (stmt_open && stmt_open->dynquery)
 							{
@@ -2114,6 +2126,56 @@ dynsql_parser_setup(struct ParseState *pstate, void *params)
 }
 
 /*
+ * Check the assignment of the result of the dynamic query of a cursor
+ * opened by OPEN ... FOR EXECUTE to the target of FETCH.
+ *
+ * The plan of the query was prepared by check_dynamic_sql() when the OPEN
+ * statement was checked. The parameters of a dynamic query are the USING
+ * expressions, not PL/pgSQL variables, so the query has to be checked in
+ * dynamic SQL mode, and with the dynamic SQL parser hooks.
+ */
+static void
+check_dynamic_cursor_fetch(PLpgSQL_checkstate *cstate,
+						   PLpgSQL_expr *dynexpr,
+						   PLpgSQL_variable *target,
+						   List *params)
+{
+	DynSQLParams *dsp;
+	bool		save_allow_mp = cstate->allow_mp;
+	bool		save_is_dynsql = cstate->is_dynsql;
+	bool		save_found_mp = cstate->found_mp;
+
+	/*
+	 * The plan cache keeps a pointer to the hook state when the plan is
+	 * (re)built, so it has to live as long as the plan.
+	 */
+	dsp = (DynSQLParams *) MemoryContextAllocZero(cstate->check_cxt,
+												  sizeof(DynSQLParams));
+	dsp->args = params;
+	dsp->cstate = cstate;
+	dsp->use_params = false;
+
+	PG_TRY();
+	{
+		cstate->allow_mp = true;
+		cstate->is_dynsql = true;
+		cstate->found_mp = false;
+
+		plpgsql_check_assignment_to_variable_with_parser_setup(cstate, dynexpr,
+															   target, -1,
+															   (ParserSetupHook) dynsql_parser_setup,
+															   (void *) dsp);
+	}
+	PG_FINALLY();
+	{
+		cstate->allow_mp = save_allow_mp;
+		cstate->is_dynsql = save_is_dynsql;
+		cstate->found_mp = save_found_mp;
+	}
+	PG_END_TRY();
+}
+
+/*
  * Returns true if record variable has assigned some type
  */
 static bool
@@ -2350,7 +2412,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 	if (dynquery)
 	{
 		volatile PLpgSQL_expr *dynexpr = NULL;
-		volatile DynSQLParams dsp;
+		DynSQLParams *dsp;
 		volatile bool is_ok = true;
 
 		dynexpr = palloc0(sizeof(PLpgSQL_expr));
@@ -2358,9 +2420,18 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 		dynexpr->expr_rw_param = NULL;
 		dynexpr->query = dynquery;
 
-		dsp.args = params;
-		dsp.cstate = cstate;
-		dsp.use_params = false;
+		/*
+		 * The plan cache keeps a pointer to the hook state, and uses it when
+		 * the plan has to be rebuilt (e.g. after a change of search_path).
+		 * The plan can be used after we return (FETCH from a cursor opened
+		 * by OPEN ... FOR EXECUTE), so the state has to live as long as the
+		 * plan, i.e. until the end of the check.
+		 */
+		dsp = (DynSQLParams *) MemoryContextAllocZero(cstate->check_cxt,
+													  sizeof(DynSQLParams));
+		dsp->args = params;
+		dsp->cstate = cstate;
+		dsp->use_params = false;
 
 		PG_TRY();
 		{
@@ -2373,7 +2444,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 				plpgsql_check_expr_generic_with_parser_setup(cstate,
 															 (PLpgSQL_expr *) dynexpr,
 															 (ParserSetupHook) dynsql_parser_setup,
-															 (void *) &dsp);
+															 (void *) dsp);
 
 				if (cstate->last_expr == dynexpr && !cstate->last_expr_plan_is_valid)
 					is_ok = false;
@@ -2389,7 +2460,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 				is_ok = plpgsql_check_expr_generic_with_parser_setup_safe(cstate,
 																		  (PLpgSQL_expr *) dynexpr,
 																		  (ParserSetupHook) dynsql_parser_setup,
-																		  (void *) &dsp);
+																		  (void *) dsp);
 			}
 
 			if (!is_ok)
@@ -2399,7 +2470,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 				no_report = true;
 			}
 
-			if (!no_report && expr_is_const && !cstate->found_mp && (!params || !dsp.use_params))
+			if (!no_report && expr_is_const && !cstate->found_mp && (!params || !dsp->use_params))
 			{
 				/* probably useless dynamic command */
 				plpgsql_check_put_error(cstate,
@@ -2411,7 +2482,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 										0, NULL, NULL);
 			}
 
-			if (!no_report && params && !dsp.use_params)
+			if (!no_report && params && !dsp->use_params)
 			{
 				plpgsql_check_put_error(cstate,
 										0, 0,
@@ -2430,7 +2501,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 				{
 					plpgsql_check_returned_expr_with_parser_setup(cstate, (PLpgSQL_expr *) dynexpr, false,
 																  (ParserSetupHook) dynsql_parser_setup,
-																  (void *) &dsp);
+																  (void *) dsp);
 					cstate->found_return_query = true;
 				}
 				else if (into)
@@ -2438,7 +2509,7 @@ check_dynamic_sql(PLpgSQL_checkstate *cstate,
 					check_variable(cstate, target);
 					plpgsql_check_assignment_to_variable_with_parser_setup(cstate, (PLpgSQL_expr *) dynexpr, target, -1,
 																		   (ParserSetupHook) dynsql_parser_setup,
-																		   (void *) &dsp);
+																		   (void *) dsp);
 				}
 			}
 		}
