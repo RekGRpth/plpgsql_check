@@ -72,7 +72,7 @@ typedef struct plpgsql_hashent
 
 static void function_check(PLpgSQL_function *func, PLpgSQL_checkstate *cstate);
 static void trigger_check(PLpgSQL_function *func, Node *tdata, PLpgSQL_checkstate *cstate);
-static void release_exprs(List *exprs);
+static void release_exprs(PLpgSQL_checkstate *cstate);
 static int	load_configuration(HeapTuple procTuple, bool *reload_config);
 static void init_datum_dno(PLpgSQL_checkstate *cstate, int dno, bool is_auto, bool is_protected);
 static PLpgSQL_datum *copy_plpgsql_datum(PLpgSQL_checkstate *cstate, PLpgSQL_datum *datum);
@@ -488,7 +488,7 @@ plpgsql_check_function_internal(plpgsql_check_result_info *ri,
 		if (OidIsValid(cinfo->relid))
 			relation_close(trigdata.tg_relation, AccessShareLock);
 
-		release_exprs(cstate.exprs);
+		release_exprs(&cstate);
 	}
 	PG_CATCH();
 	{
@@ -513,7 +513,7 @@ plpgsql_check_function_internal(plpgsql_check_result_info *ri,
 				plch_use_count(function)--;
 				function_is_pinned = false;
 			}
-			release_exprs(cstate.exprs);
+			release_exprs(&cstate);
 		}
 
 		/*
@@ -596,7 +596,15 @@ passive_check_func_beg(PLpgSQL_execstate *estate, PLpgSQL_function *func, plch_f
 			cinfo.fn_oid = func->fn_oid;
 		}
 		else
+		{
 			cinfo.volatility = PROVOLATILE_VOLATILE;
+
+			/*
+			 * An inline code block (DO) can use transaction control like a
+			 * procedure.
+			 */
+			cinfo.is_procedure = true;
+		}
 
 		cinfo.fatal_errors = plpgsql_check_fatal_errors;
 		cinfo.other_warnings = plpgsql_check_other_warnings;
@@ -664,6 +672,14 @@ passive_check_func_beg(PLpgSQL_execstate *estate, PLpgSQL_function *func, plch_f
 		/* raise warning if search_path is not assigned */
 		do_search_path_assignment_warning(&cstate);
 
+		/*
+		 * Like in active mode, the check runs inside an always rolled back
+		 * subtransaction, so objects created by pragmas (table, sequence) are
+		 * ephemeral and don't affect the execution of the function.
+		 */
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(oldcontext);
+
 		PG_TRY();
 		{
 			/*
@@ -690,7 +706,11 @@ passive_check_func_beg(PLpgSQL_execstate *estate, PLpgSQL_function *func, plch_f
 				plpgsql_check_report_too_high_volatility(&cstate);
 			}
 
-			release_exprs(cstate.exprs);
+			release_exprs(&cstate);
+
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcontext);
+			CurrentResourceOwner = oldowner;
 		}
 		PG_CATCH();
 		{
@@ -700,9 +720,12 @@ passive_check_func_beg(PLpgSQL_execstate *estate, PLpgSQL_function *func, plch_f
 			MemoryContextSwitchTo(oldcontext);
 			edata = CopyErrorData();
 			FlushErrorState();
+
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(oldcontext);
 			CurrentResourceOwner = oldowner;
 
-			release_exprs(cstate.exprs);
+			release_exprs(&cstate);
 
 			edata->sqlerrcode = ERRCODE_QUERY_CANCELED;
 			ReThrowError(edata);
@@ -1444,6 +1467,7 @@ setup_cstate(PLpgSQL_checkstate *cstate,
 	cstate->cinfo = cinfo;
 	cstate->argnames = NIL;
 	cstate->exprs = NIL;
+	cstate->detached_plans = NIL;
 	cstate->used_variables = NULL;
 	cstate->modif_variables = NULL;
 	cstate->out_variables = NULL;
@@ -1542,21 +1566,34 @@ load_configuration(HeapTuple procTuple, bool *reload_config)
 }
 
 /*
- * Release all plans created in check time
+ * Release all plans created in check time, and return back the plans
+ * detached from expressions by prepare_plan().
  *
  */
 static void
-release_exprs(List *exprs)
+release_exprs(PLpgSQL_checkstate *cstate)
 {
 	ListCell   *l;
 
-	foreach(l, exprs)
+	foreach(l, cstate->exprs)
 	{
 		PLpgSQL_expr *expr = (PLpgSQL_expr *) lfirst(l);
 
 		SPI_freeplan(expr->plan);
 		expr->plan = NULL;
 	}
+
+	/* the most recently detached plan is first */
+	foreach(l, cstate->detached_plans)
+	{
+		List	   *detached = (List *) lfirst(l);
+		PLpgSQL_expr *expr = (PLpgSQL_expr *) linitial(detached);
+
+		expr->plan = (SPIPlanPtr) lsecond(detached);
+	}
+
+	cstate->exprs = NIL;
+	cstate->detached_plans = NIL;
 }
 
 /*

@@ -256,6 +256,51 @@ $$ language plpgsql;
 select cf_f11();
 select cf_f12();
 
+-- an inline code block cannot be marked as VOLATILE, so the performance
+-- warnings don't report its volatility
+set plpgsql_check.show_performance_warnings = on;
+
+do $$
+begin
+  perform 1;
+end;
+$$;
+
+set plpgsql_check.show_performance_warnings = off;
+
+-- the transaction control is allowed in an inline code block
+create table cf_tab2(a int);
+
+do $$
+begin
+  insert into cf_tab2 values(1);
+  commit;
+  insert into cf_tab2 values(2);
+  rollback;
+end;
+$$;
+
+select * from cf_tab2;
+
+drop table cf_tab2;
+
+-- the caret is displayed also when the error is at the end of the query
+set check_function_bodies to off;
+
+create function cf_f13() returns int as $$
+declare x int;
+begin
+  select 1 +
+    into x;
+  return 1 +
+         2 +;
+end;
+$$ language plpgsql;
+
+reset check_function_bodies;
+
+select * from plpgsql_check_function('cf_f13()', fatal_errors => false);
+
 -- in the fresh_start mode every routine is checked only once
 set plpgsql_check.mode = 'fresh_start';
 
@@ -276,6 +321,7 @@ drop function cf_f9();
 drop function cf_f10();
 drop function cf_f11();
 drop function cf_f12();
+drop function cf_f13();
 drop procedure cf_p1();
 drop type cf_enum;
 drop type cf_type1;

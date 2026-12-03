@@ -950,4 +950,44 @@ $$ language plpgsql;
 
 select * from plpgsql_check_function('ew_f18i', fatal_errors => false, security_warnings => true);
 
+-- the same for errors found by the parser of the format specifier, and
+-- for the check of the assignment of a variable
+create function ew_f18j(p text)
+returns void as $$
+declare v text;
+begin
+  execute format('select %I %', p);
+  v := format('select %L %0$s', p);
+  execute v;
+end;
+$$ language plpgsql;
+
+select * from plpgsql_check_function('ew_f18j', fatal_errors => false, security_warnings => true);
+
 drop function ew_f18i(text);
+drop function ew_f18j(text);
+
+-- the result of COALESCE, CASE, NULLIF, GREATEST and LEAST can be
+-- the value of an unsanitized argument, so it is not safe, and a variable
+-- assigned from such an expression is not sanitized
+create function ew_f23a(p text)
+returns void as $$
+declare v text;
+begin
+  execute 'select ' || coalesce(p, '1');
+  execute 'select ' || case when p is null then '1' else p end;
+  execute 'select ' || nullif(p, '');
+  execute 'select ' || greatest(p, '1');
+  execute 'select ' || least(p, '1');
+  v := coalesce(p, '');
+  execute 'select * from ' || v;
+  -- sanitized or constant results are safe
+  execute 'select ' || coalesce(quote_literal(p), '1');
+  execute 'select ' || case when p is null then '1' else quote_literal(p) end;
+  execute 'select ' || nullif('1', p);
+end;
+$$ language plpgsql;
+
+select * from plpgsql_check_function('ew_f23a', security_warnings => true);
+
+drop function ew_f23a(text);

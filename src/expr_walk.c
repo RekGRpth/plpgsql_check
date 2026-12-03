@@ -482,19 +482,19 @@ plpgsql_check_funcexpr(PLpgSQL_checkstate *cstate, Query *query, char *query_str
 /*
  * Support macros for text_format()
  */
-#define ADVANCE_PARSE_POINTER(ptr,end_ptr) \
+#define ADVANCE_PARSE_POINTER(ptr,end_ptr,wp) \
 	do { \
 		if (++(ptr) >= (end_ptr)) \
 		{ \
 			if (wp) \
-				plpgsql_check_put_error(wp->cstate, \
+				plpgsql_check_put_error((wp)->cstate, \
 										ERRCODE_INVALID_PARAMETER_VALUE, 0, \
 										"unterminated format() type specifier", \
 										NULL, \
-										"For a single \"%%\" use \"%%%%\".", \
+										"For a single \"%\" use \"%%\".", \
 										PLPGSQL_CHECK_ERROR, \
 										location, \
-										wp->query_str, NULL); \
+										(wp)->query_str, NULL); \
 			*is_error = true; \
 		} \
 	} while (0)
@@ -540,7 +540,7 @@ text_format_parse_digits(const char **ptr,
 		}
 		val = newval;
 
-		ADVANCE_PARSE_POINTER(cp, end_ptr);
+		ADVANCE_PARSE_POINTER(cp, end_ptr, wp);
 		if (*is_error)
 			return false;
 
@@ -609,7 +609,7 @@ text_format_parse_format(const char *start_ptr,
 			return NULL;
 		}
 
-		ADVANCE_PARSE_POINTER(cp, end_ptr);
+		ADVANCE_PARSE_POINTER(cp, end_ptr, wp);
 		if (*is_error)
 			return NULL;
 	}
@@ -618,7 +618,7 @@ text_format_parse_format(const char *start_ptr,
 	while (*cp == '-')
 	{
 		*left_justify = true;
-		ADVANCE_PARSE_POINTER(cp, end_ptr);
+		ADVANCE_PARSE_POINTER(cp, end_ptr, wp);
 		if (*is_error)
 			return NULL;
 	}
@@ -626,7 +626,7 @@ text_format_parse_format(const char *start_ptr,
 	if (*cp == '*')
 	{
 		/* Handle indirect width */
-		ADVANCE_PARSE_POINTER(cp, end_ptr);
+		ADVANCE_PARSE_POINTER(cp, end_ptr, wp);
 		if (*is_error)
 			return NULL;
 
@@ -670,7 +670,7 @@ text_format_parse_format(const char *start_ptr,
 				return NULL;
 			}
 
-			ADVANCE_PARSE_POINTER(cp, end_ptr);
+			ADVANCE_PARSE_POINTER(cp, end_ptr, wp);
 			if (*is_error)
 				return NULL;
 		}
@@ -943,6 +943,9 @@ check_fmt_string(const char *fmt,
 	int			nargs = args ? list_length(args) : -1;
 	int			required_nargs = args ? 0 : -1;
 
+	/* errors of the format string are reported only when no_error is false */
+	check_funcexpr_walker_params *error_wp = no_error ? NULL : wp;
+
 	/* Parsed positions can be INT_MAX; leave room for the format argument. */
 	int64		arg = 1;
 
@@ -959,7 +962,7 @@ check_fmt_string(const char *fmt,
 		if (*cp != '%')
 			continue;
 
-		ADVANCE_PARSE_POINTER(cp, end_ptr);
+		ADVANCE_PARSE_POINTER(cp, end_ptr, error_wp);
 
 		if (*is_error)
 			return -1;
@@ -970,7 +973,7 @@ check_fmt_string(const char *fmt,
 		/* Parse the optional portions of the format specifier */
 		cp = text_format_parse_format(cp, end_ptr,
 									  &argpos, &widthpos, &width, &left_justify,
-									  location, wp, is_error);
+									  location, error_wp, is_error);
 
 		if (*is_error)
 			return -1;
@@ -1350,6 +1353,43 @@ plpgsql_check_is_sql_injection_vulnerable(PLpgSQL_checkstate *cstate,
 	else if (IsA(node, RelabelType))
 	{
 		return plpgsql_check_is_sql_injection_vulnerable(cstate, expr, (Node *) ((RelabelType *) node)->arg, location);
+	}
+	else if (IsA(node, CoalesceExpr) || IsA(node, MinMaxExpr))
+	{
+		List	   *args = IsA(node, CoalesceExpr) ?
+			((CoalesceExpr *) node)->args : ((MinMaxExpr *) node)->args;
+		ListCell   *lc;
+
+		/* the result can be the value of any argument */
+		foreach(lc, args)
+		{
+			if (plpgsql_check_is_sql_injection_vulnerable(cstate, expr, lfirst(lc), location))
+				return true;
+		}
+
+		return false;
+	}
+	else if (IsA(node, CaseExpr))
+	{
+		CaseExpr   *caseexpr = (CaseExpr *) node;
+		ListCell   *lc;
+
+		/* the result can be the value of any result (but not of a condition) */
+		foreach(lc, caseexpr->args)
+		{
+			CaseWhen   *casewhen = (CaseWhen *) lfirst(lc);
+
+			if (plpgsql_check_is_sql_injection_vulnerable(cstate, expr, (Node *) casewhen->result, location))
+				return true;
+		}
+
+		return caseexpr->defresult &&
+			plpgsql_check_is_sql_injection_vulnerable(cstate, expr, (Node *) caseexpr->defresult, location);
+	}
+	else if (IsA(node, NullIfExpr))
+	{
+		/* the result is NULL or the value of the first argument */
+		return plpgsql_check_is_sql_injection_vulnerable(cstate, expr, linitial(((NullIfExpr *) node)->args), location);
 	}
 	else if (IsA(node, Param))
 	{
