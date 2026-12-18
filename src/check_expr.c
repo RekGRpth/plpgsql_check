@@ -724,19 +724,19 @@ postcheck_cstate_set(PLpgSQL_checkstate *cstate,
  */
 static void
 expr_should_be_unlabeled(PLpgSQL_checkstate *cstate,
-						CachedPlanSource *plansource,
-						char *query_str)
+						 CachedPlanSource *plansource,
+						 char *query_str)
 {
-	RawStmt	   *parsetree = plansource->raw_parse_tree;
+	RawStmt    *parsetree = plansource->raw_parse_tree;
 	SelectStmt *select_stmt = NULL;
 
 	if (!cstate->cinfo->extra_warnings)
 		return;
 
 	/*
-	 * This test should be processed on parse tree. On the Query node
-	 * is not possible detect explicitly used label. Lot of commonly
-	 * used expressions are labeled at this stage (casts, field selection, etc)
+	 * This test should be processed on parse tree. On the Query node is not
+	 * possible detect explicitly used label. Lot of commonly used expressions
+	 * are labeled at this stage (casts, field selection, etc)
 	 */
 	if (IsA(parsetree->stmt, SelectStmt))
 		select_stmt = (SelectStmt *) parsetree->stmt;
@@ -2304,22 +2304,18 @@ plpgsql_check_expr_as_rvalue_with_parser_setup_fatal(PLpgSQL_checkstate *cstate,
 	PG_TRY();
 	{
 		char	   *local_err_text;
-		bool		free_local_err_text;
 
 		if (cstate->estate->err_text)
 		{
-			local_err_text = (char *) cstate->estate->err_text;
-			free_local_err_text = false;
+			local_err_text = pstrdup(cstate->estate->err_text);
 		}
 		else if (cstate->estate->err_stmt)
 		{
 			local_err_text = plpgsql_check_prepare_err_text_with_target_vardecl(cstate, cstate->estate->err_stmt, -1);
-			free_local_err_text = local_err_text != NULL;
 		}
 		else
 		{
 			local_err_text = NULL;
-			free_local_err_text = false;
 		}
 
 		prepare_plan(cstate, expr, 0, parser_setup, arg, is_expression);
@@ -2699,7 +2695,7 @@ no_other_check:
 		if (tupdesc)
 			ReleaseTupleDesc(tupdesc);
 
-		if (free_local_err_text)
+		if (local_err_text)
 			pfree(local_err_text);
 
 		expr->target_param = save_target_param;
