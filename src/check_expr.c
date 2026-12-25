@@ -27,9 +27,6 @@
 #include "tcop/utility.h"
 #include "utils/lsyscache.h"
 
-
-#include "nodes/print.h"
-
 static void collect_volatility(PLpgSQL_checkstate *cstate, Query *query);
 static Query *ExprGetQuery(PLpgSQL_checkstate *cstate, PLpgSQL_expr *expr, CachedPlanSource *plansource);
 static bool check_pure_expr(PLpgSQL_checkstate *cstate, Query *query, char *query_str);
@@ -1142,6 +1139,9 @@ is_pure_expr(PLpgSQL_checkstate *cstate, Query *query, char *query_str)
 		return false;
 
 	if (list_length(query->targetList) > 1)
+		return false;
+
+	if (query->cteList)
 		return false;
 
 	n = (Node *) linitial(query->targetList);
