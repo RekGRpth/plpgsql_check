@@ -31,6 +31,24 @@ module_version_arr = module_version_minor.split('.')
 module_version = module_version_arr[0] + '.' + module_version_arr[1]
 module_name = meson.project_name()
 
+pg_cppflags_raw = run_command(pg_config, '--cppflags', check: true).stdout().strip()
+pg_cppflags = []
+if pg_cppflags_raw != ''
+  pg_cppflags = pg_cppflags_raw.split()
+endif
+
+pg_cflags_raw = run_command(pg_config, '--cflags', check: true).stdout().strip()
+pg_cflags = []
+if pg_cflags_raw != ''
+  pg_cflags = pg_cflags_raw.split()
+endif
+
+pg_cflags_sl_raw = run_command(pg_config, '--cflags_sl', check: true).stdout().strip()
+pg_cflags_sl = []
+if pg_cflags_sl_raw != ''
+  pg_cflags_sl = pg_cflags_sl_raw.split()
+endif
+
 sources = files(
   'src/assign.c',
   'src/cursors_leaks.c',
@@ -57,8 +75,8 @@ sources = files(
 data = [ module_name + '.control',
          module_name + '--' + module_version + '.sql' ]
 
-tests = [ 'plpgsql_check_active',
-          'plpgsql_check_passive',
+tests = [ 'plpgsql_check_passive',
+          'plpgsql_check_active',
           'plpgsql_check_active-'  + pg_version_major.to_string(),
           'plpgsql_check_passive-' + pg_version_major.to_string(),
           'plpgsql_check_profiler',
@@ -93,7 +111,7 @@ coptions = []
 
 if pg_version_major >= 19
   if meson.get_compiler('c').get_id() == 'msvc'
-    coptions = ['c_std=c11']
+    coptions += ['c_std=c11']
   endif
 endif
 
@@ -121,12 +139,14 @@ endif
 module_lib = shared_module(
   module_name,
   sources,
-  c_args: cargs,
+  c_args: cargs + pg_cflags + pg_cflags_sl,
+  cpp_args: pg_cppflags,
   include_directories: incdir,
   install: true,
   install_dir: pkglibdir,
   name_prefix: '',
   dependencies: postgres_lib,
+  install_rpath: libdir,
   override_options: coptions,
 )
 
