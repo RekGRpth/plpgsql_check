@@ -139,7 +139,7 @@ endif
 module_lib = shared_module(
   module_name,
   sources,
-  c_args: pg_cflags + pg_cflags_sl,
+  c_args: cargs + pg_cflags + pg_cflags_sl,
   cpp_args: pg_cppflags,
   include_directories: incdir,
   install: true,
