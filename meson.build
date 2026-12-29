@@ -57,8 +57,8 @@ sources = files(
 data = [ module_name + '.control',
          module_name + '--' + module_version + '.sql' ]
 
-tests = [ 'plpgsql_check_active',
-          'plpgsql_check_passive',
+tests = [ 'plpgsql_check_passive',
+          'plpgsql_check_active',
           'plpgsql_check_active-'  + pg_version_major.to_string(),
           'plpgsql_check_passive-' + pg_version_major.to_string(),
           'plpgsql_check_profiler',
