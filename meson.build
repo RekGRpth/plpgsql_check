@@ -124,16 +124,21 @@ if compiler_name == 'msvc'
                                         dirs: libdir,
                                         static: true,
                                         required: true )
+  cargs = []
 else
   incdir = [ includedir_server ]
   postgres_lib = []
+  # see issue #236
+  cargs = ['-D_GNU_SOURCE']
+endif
+
+if host_machine.system() != 'windows'
+  add_project_arguments('-D_GNU_SOURCE', language: 'c')
 endif
 
 if compiler_name == 'gcc' and pg_version_major <= 15
   # see issue 207
-  cargs = ['-Wno-error=incompatible-pointer-types', '--no-warnings' ]
-else
-  cargs = []
+  cargs += ['-Wno-error=incompatible-pointer-types', '--no-warnings' ]
 endif
 
 module_lib = shared_module(
